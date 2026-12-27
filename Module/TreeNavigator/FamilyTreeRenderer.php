@@ -19,7 +19,6 @@ use Fisharebest\Webtrees\Gedcom;
 use Fisharebest\Webtrees\I18N;
 use Fisharebest\Webtrees\Individual;
 use Fisharebest\Webtrees\Http\RequestHandlers\AddNewFact;
-use Fisharebest\Webtrees\Session;
 use Fisharebest\Webtrees\Tree;
 use Illuminate\Support\Collection;
 
@@ -59,7 +58,7 @@ class FamilyTreeRenderer
     /** @var array<array> Collected edges */
     private array $edges = [];
 
-    /** @var int Unique node id counter */
+    private string $nodeIdPrefix = 'n';
     private int $nodeIdCounter = 0;
 
     /** @var bool Default state for the Details toggle */
@@ -105,59 +104,25 @@ class FamilyTreeRenderer
         $this->fullPageUrl = $fullPageUrl;
     }
 
-    /**
-     * Initialize session tracking for visited nodes.
-     */
-    public function prepare(): void
+    private function resetGraph(bool $expansion): void
     {
-        $tName = $this->tree->name();
-        $visited = Session::get('SPNav_visited', []);
-        if (!isset($visited[$tName])) {
-            $visited[$tName] = [];
-        }
-        $visited[$tName][$this->rootXref] = [];
-        Session::put('SPNav_visited', $visited);
-    }
+        $this->nodes = [];
+        $this->edges = [];
+        $this->visited = [];
+        $this->nodeIdCounter = 0;
 
-    /**
-     * Restore session state for AJAX continuation.
-     */
-    public function restore(): void
-    {
-        $visited = Session::get('SPNav_visited', []);
-        $tName = $this->tree->name();
-        $this->nodeIdCounter = (int) ($visited[$tName][$this->rootXref]['_nodeIdCounter_'] ?? 0);
-    }
-
-    private function markVisited(string $xref): int
-    {
-        $visited = Session::get('SPNav_visited', []);
-        $tName = $this->tree->name();
-        $root = $this->rootXref;
-
-        $count = $visited[$tName][$root][$xref] ?? -1;
-        $visited[$tName][$root][$xref] = $count + 1;
-        $visited[$tName][$root]['_nodeIdCounter_'] = $this->nodeIdCounter;
-        Session::put('SPNav_visited', $visited);
-
-        return $count + 1;
+        // A full view replaces the graph. Each AJAX expansion is merged into it,
+        // so give the entire response its own ID prefix, even for parallel requests.
+        $this->nodeIdPrefix = $expansion ? 'n' . bin2hex(random_bytes(12)) . '_' : 'n';
     }
 
     private function nextNodeId(): string
     {
-        return 'n' . ($this->nodeIdCounter++);
-    }
-
-    private function saveNodeIdCounter(): void
-    {
-        $visited = Session::get('SPNav_visited', []);
-        $tName = $this->tree->name();
-        $visited[$tName][$this->rootXref]['_nodeIdCounter_'] = $this->nodeIdCounter;
-        Session::put('SPNav_visited', $visited);
+        return $this->nodeIdPrefix . $this->nodeIdCounter++;
     }
 
     /**
-     * Pre-seed the visited array with xrefs already known to the client.
+     * Record xrefs already known to the client.
      * This prevents the server from re-building subtrees for people
      * that are already rendered in the browser.
      */
@@ -179,18 +144,13 @@ class FamilyTreeRenderer
         $this->prefix = $cardName;
 
         // Build JSON tree data
-        $this->nodes = [];
-        $this->edges = [];
-        $this->visited = [];
-        $this->collectTree($person, 0, null, true, '');
-
-        // Save nodeIdCounter to session so AJAX expansions continue from here
-        $this->saveNodeIdCounter();
+        $this->resetGraph(false);
+        $rootId = $this->collectTree($person, 0, null, true, '');
 
         $treeData = json_encode([
             'nodes' => array_values($this->nodes),
             'edges' => $this->edges,
-            'rootId' => 'n0',
+            'rootId' => $rootId,
         ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_UNESCAPED_UNICODE);
 
         $expandUrl = route(SpTreeExplorerHandler::class, [
@@ -528,8 +488,6 @@ class FamilyTreeRenderer
             return $nodeId;
         }
         $this->visited[$visitKey] = true;
-
-        $this->markVisited($xref);
 
         $nodeId = $this->nextNodeId();
         $personData = $this->buildPersonData($person, $isOrigin);
@@ -1261,9 +1219,7 @@ class FamilyTreeRenderer
             return json_encode(['nodes' => [], 'edges' => []]);
         }
 
-        $this->nodes = [];
-        $this->edges = [];
-        $this->visited = [];
+        $this->resetGraph(true);
 
         // Load exactly 1 ancestor generation per click (tree icon handles further expansion)
         $this->maxGenUp = $generation;
@@ -1271,9 +1227,6 @@ class FamilyTreeRenderer
 
         // personId = xref of the child whose parents we're expanding (to exclude from siblings)
         $rootId = $this->collectTree($person, 1, $family, false, $personId, $generation);
-
-        // Save updated counter for subsequent AJAX calls
-        $this->saveNodeIdCounter();
 
         return json_encode([
             'nodes' => array_values($this->nodes),
@@ -1292,14 +1245,9 @@ class FamilyTreeRenderer
             return json_encode(['nodes' => [], 'edges' => [], 'rootId' => null]);
         }
 
-        $this->nodes = [];
-        $this->edges = [];
-        $this->visited = [];
-        $this->nodeIdCounter = 0;
+        $this->resetGraph(false);
 
         $rootId = $this->collectTree($person, 0, null, true, '');
-
-        $this->saveNodeIdCounter();
 
         return json_encode([
             'nodes' => array_values($this->nodes),
@@ -1320,9 +1268,7 @@ class FamilyTreeRenderer
 
         $family = ($familyXref !== '') ? Registry::familyFactory()->make($familyXref, $tree) : null;
 
-        $this->nodes = [];
-        $this->edges = [];
-        $this->visited = [];
+        $this->resetGraph(true);
 
         // Load exactly 1 generation of children per click (lazy placeholder handles further expansion)
         $this->maxGenDown = $generation;
@@ -1354,8 +1300,6 @@ class FamilyTreeRenderer
                 $childRootIds[] = $childNodeId;
             }
         }
-
-        $this->saveNodeIdCounter();
 
         return json_encode([
             'nodes' => array_values($this->nodes),

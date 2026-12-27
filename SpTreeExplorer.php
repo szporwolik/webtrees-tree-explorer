@@ -32,6 +32,7 @@ use Fisharebest\Webtrees\Module\ModuleTabInterface;
 use Fisharebest\Webtrees\Module\ModuleTabTrait;
 use Fisharebest\Webtrees\Tree;
 use Fisharebest\Webtrees\Registry;
+use Fisharebest\Webtrees\Session;
 use Fisharebest\Webtrees\Validator;
 use Fisharebest\Webtrees\View;
 
@@ -65,7 +66,7 @@ class SpTreeExplorer extends AbstractModule implements ModuleGlobalInterface, Mo
 
     public function customModuleVersion(): string
     {
-        return '0.7.3';
+        return '0.7.4';
     }
 
     public function customModuleLatestVersionUrl(): string
@@ -148,7 +149,6 @@ class SpTreeExplorer extends AbstractModule implements ModuleGlobalInterface, Mo
         // Profile tab: load a compact overview around the current person.
         $renderer->setGenerationLimits(2, -2); // grandparents up, grandchildren down
         $renderer->setProfileTabOptions(true, $this->chartUrl($individual));
-        $renderer->prepare();
 
         [$cardHtml, $initScript] = $renderer->buildViewport($individual, true);
 
@@ -222,6 +222,12 @@ class SpTreeExplorer extends AbstractModule implements ModuleGlobalInterface, Mo
      */
     public function boot(): void
     {
+        // Versions through 0.7.3 accumulated per-root data in guest and user sessions.
+        // Discard just that key on the next request, even outside the chart.
+        if (Session::has('SPNav_visited')) {
+            Session::forget('SPNav_visited');
+        }
+
         $routerContainer = Registry::container()->get(RouterContainer::class);
         assert($routerContainer instanceof RouterContainer);
 
@@ -319,7 +325,6 @@ class SpTreeExplorer extends AbstractModule implements ModuleGlobalInterface, Mo
             $this->getPreference('default_advanced', '1') === '1',
             $this->getPreference('default_sources', '0') === '1'
         );
-        $renderer->prepare();
 
         [$cardHtml, $initScript] = $renderer->buildViewport($individual, true);
 

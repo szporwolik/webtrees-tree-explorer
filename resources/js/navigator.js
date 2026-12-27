@@ -2511,6 +2511,12 @@ FamilyNavigator.prototype._getKnownXrefs = function () {
     return Object.keys(xrefs).join(',');
 };
 
+FamilyNavigator.prototype._hasAncestorLine = function (childNodeId, familyXref, lineIndex) {
+    return (this.parentEdges[childNodeId] || []).some(function (edge) {
+        return edge.lineIndex === lineIndex && edge.familyXref === familyXref;
+    });
+};
+
 /**
  * Expand ancestor branch in-place — fetch and merge ancestor data
  * without rebasing the whole tree.
@@ -2521,16 +2527,11 @@ FamilyNavigator.prototype.expandAncestorInPlace = function (childNodeId, familyX
     this._dbg('expandAncestorInPlace', childNodeId, 'fam=' + familyXref, 'child=' + childXref, 'line=' + lineIndex);
 
     // If ancestors for this exact line/family are already loaded (but hidden), just switch to them.
-    var existingEdges = this.parentEdges[childNodeId] || [];
-    for (var i = 0; i < existingEdges.length; i++) {
-        var existingEdge = existingEdges[i];
-        if (existingEdge.lineIndex === lineIndex && existingEdge.familyXref === familyXref) {
-            this._dbg('expandAncestorInPlace → already loaded, switching line');
-            this.activeLines[childNodeId] = lineIndex;
-            this.measureAndRender();
-            this.focusNode(childNodeId);
-            return;
-        }
+    if (this._hasAncestorLine(childNodeId, familyXref, lineIndex)) {
+        this.activeLines[childNodeId] = lineIndex;
+        this.measureAndRender();
+        this.focusNode(childNodeId);
+        return;
     }
 
     var childNode = this.nodeMap[childNodeId];
@@ -2555,12 +2556,7 @@ FamilyNavigator.prototype.expandAncestorInPlace = function (childNodeId, familyX
             nav.showLoader(false);
             if (xhr.status === 200 && xhr.responseText) {
                 try {
-                    var newData = JSON.parse(xhr.responseText);
-                    if (newData.nodes && newData.nodes.length > 0) {
-                        nav._dbg('expandAncestorInPlace → received', newData.nodes.length, 'nodes, rootId=' + newData.rootId);
-                        nav._expansionHistory.push({ type: 'ancestor', fid: familyXref, pid: childXref, lineIndex: lineIndex });
-                        nav._mergeAncestorData(childNodeId, newData, lineIndex, familyXref);
-                    }
+                    nav._mergeAncestorData(childNodeId, JSON.parse(xhr.responseText), lineIndex, familyXref, childXref);
                 } catch (e) {
                     console.error('SP Tree Explorer: ancestor expand parse error', e);
                 }
@@ -2586,7 +2582,12 @@ FamilyNavigator.prototype.expandAncestorInPlace = function (childNodeId, familyX
  * Merge fetched ancestor data into the existing tree, connecting
  * the new subtree root to the given child node.
  */
-FamilyNavigator.prototype._mergeAncestorData = function (childNodeId, newData, lineIndex, familyXref) {
+FamilyNavigator.prototype._mergeAncestorData = function (childNodeId, newData, lineIndex, familyXref, childXref) {
+    // Another response may have already filled this line while the request was in flight.
+    if (!this.nodeMap[childNodeId] || this._hasAncestorLine(childNodeId, familyXref, lineIndex)) return;
+    if (!newData.rootId || !newData.nodes || !newData.nodes.length) return;
+
+    this._expansionHistory.push({ type: 'ancestor', fid: familyXref, pid: childXref, lineIndex: lineIndex });
     this._dbg('_mergeAncestorData', childNodeId, 'rootId=' + newData.rootId, 'line=' + lineIndex,
         'nodes=' + newData.nodes.length, 'edges=' + (newData.edges ? newData.edges.length : 0),
         'parentEdgesBefore=' + (this.parentEdges[childNodeId] ? this.parentEdges[childNodeId].length : 0));
@@ -2689,12 +2690,12 @@ FamilyNavigator.prototype.navigateTo = function (xref) {
                     var newData = JSON.parse(xhr.responseText);
                     if (newData.nodes && newData.nodes.length > 0) {
                         nav._dbg('navigateTo → received', newData.nodes.length, 'nodes, rootId=' + newData.rootId, 'gen=' + nav._treeGeneration);
+                        nav._treeGeneration++; // Also discard expansions started while navigation was pending.
                         nav.treeData = newData;
                         nav.activeLines = {};
                         nav._expansionHistory = [];
 
-                        // Update expandUrl to use the new rootXref so that
-                        // subsequent AJAX calls use the correct session counter
+                        // Keep subsequent expansion URLs in sync with the displayed root.
                         nav.expandUrl = nav.expandUrl.replace(
                             /rootXref=[^&]*/,
                             'rootXref=' + encodeURIComponent(xref)
@@ -2773,19 +2774,10 @@ FamilyNavigator.prototype.expandLazyNode = function (lazyNodeId) {
             nav.showLoader(false);
             if (xhr.status === 200 && xhr.responseText) {
                 try {
-                    var newData = JSON.parse(xhr.responseText);
-                    if ((newData.nodes && newData.nodes.length > 0) || (newData.childRootIds && newData.childRootIds.length > 0)) {
-                        nav._expansionHistory.push({ type: 'lazy', fid: fid, pid: pid, dir: direction });
-                        nav.mergeLazyData(lazyNodeId, newData);
-                    } else {
-                        // Empty response — remove the lazy node silently
-                        delete nav.nodeMap[lazyNodeId];
-                        nav.measureAndRender();
-                    }
+                    nav.mergeLazyData(lazyNodeId, JSON.parse(xhr.responseText));
                 } catch (e) {
                     console.error('SP Tree Explorer: expand parse error', e);
-                    delete nav.nodeMap[lazyNodeId];
-                    nav.measureAndRender();
+                    nav._showToast(__('Server error \u2014 please try again.'));
                 }
             } else if (xhr.status !== 0) {
                 // HTTP error — keep node so user can retry
@@ -2806,7 +2798,15 @@ FamilyNavigator.prototype.expandLazyNode = function (lazyNodeId) {
  */
 FamilyNavigator.prototype.mergeLazyData = function (lazyNodeId, newData) {
     var lazyNode = this.nodeMap[lazyNodeId];
-    var direction = (lazyNode && lazyNode.direction) || 'up';
+    if (!lazyNode || lazyNode.type !== 'lazy') return;
+    if (!Array.isArray(newData.nodes) || !Array.isArray(newData.edges)) return;
+
+    var direction = lazyNode.direction || 'up';
+    // Empty results still remove the placeholder and its edge, but need no replay.
+    if (newData.nodes.length) {
+        var pid = direction === 'down' ? (lazyNode.personXref || '') : (lazyNode.childXref || lazyNode.familyXref);
+        this._expansionHistory.push({ type: 'lazy', fid: lazyNode.familyXref, pid: pid, dir: direction });
+    }
 
     this._dbg('mergeLazyData', lazyNodeId, 'dir=' + direction, 'nodes=' + (newData.nodes ? newData.nodes.length : 0), 'rootId=' + newData.rootId);
 
@@ -3907,6 +3907,38 @@ FamilyNavigator.prototype._replayExpansions = function (expList, ancList, callba
     processNext(0);
 };
 
+// A shared link may still be loading when the user switches to a different root.
+// Only advance the queue for the current graph, once per request.
+FamilyNavigator.prototype._requestReplay = function (url, merge, callback) {
+    var nav = this;
+    var gen = this._treeGeneration;
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', url, true);
+    xhr.timeout = 30000;
+    xhr.ontimeout = function () {
+        if (gen !== nav._treeGeneration) return;
+        nav._showToast(__('Request timed out \u2014 some branches may not have loaded.'));
+        callback();
+    };
+    xhr.onerror = function () {
+        if (gen !== nav._treeGeneration) return;
+        nav._showToast(__('Connection error \u2014 some branches may not have loaded.'));
+        callback();
+    };
+    xhr.onload = function () {
+        if (gen !== nav._treeGeneration) return;
+        if (xhr.status === 200 && xhr.responseText) {
+            try {
+                merge(JSON.parse(xhr.responseText));
+            } catch (e) {
+                console.error('SP Tree Explorer: replay error', e);
+            }
+        }
+        callback();
+    };
+    xhr.send();
+};
+
 /**
  * Find and expand a lazy node matching the given family/person xrefs.
  */
@@ -3940,34 +3972,9 @@ FamilyNavigator.prototype._replayLazyExpand = function (fid, pid, dir, callback)
         + '&dir=' + encodeURIComponent(direction)
         + '&known=' + encodeURIComponent(this._getKnownXrefs());
 
-    var xhr = new XMLHttpRequest();
-    xhr.open('GET', url, true);
-    xhr.timeout = 30000;
-    xhr.ontimeout = function () {
-        nav._showToast(__('Request timed out \u2014 some branches may not have loaded.'));
-        callback();
-    };
-    xhr.onerror = function () {
-        nav._showToast(__('Connection error \u2014 some branches may not have loaded.'));
-        callback();
-    };
-    xhr.onreadystatechange = function () {
-        if (xhr.readyState === 4) {
-            if (xhr.status === 200 && xhr.responseText) {
-                try {
-                    var newData = JSON.parse(xhr.responseText);
-                    if ((newData.nodes && newData.nodes.length > 0) || (newData.childRootIds && newData.childRootIds.length > 0)) {
-                        nav._expansionHistory.push({ type: 'lazy', fid: fid, pid: pid, dir: direction });
-                        nav.mergeLazyData(lazyNodeId, newData);
-                    }
-                } catch (e) {
-                    console.error('SP Tree Explorer: replay lazy parse error', e);
-                }
-            }
-            callback();
-        }
-    };
-    xhr.send();
+    this._requestReplay(url, function (data) {
+        nav.mergeLazyData(lazyNodeId, data);
+    }, callback);
 };
 
 /**
@@ -3991,16 +3998,11 @@ FamilyNavigator.prototype._replayAncestorExpand = function (fid, pid, lineIndex,
         return;
     }
 
-    // Check if already expanded for this line
-    var existingEdges = this.parentEdges[childNodeId] || [];
-    for (var i = 0; i < existingEdges.length; i++) {
-        var existingEdge = existingEdges[i];
-        if (existingEdge.lineIndex === lineIndex && existingEdge.familyXref === fid) {
-            this.activeLines[childNodeId] = lineIndex;
-            this.measureAndRender();
-            callback();
-            return;
-        }
+    if (this._hasAncestorLine(childNodeId, fid, lineIndex)) {
+        this.activeLines[childNodeId] = lineIndex;
+        this.measureAndRender();
+        callback();
+        return;
     }
 
     var childNode = this.nodeMap[childNodeId];
@@ -4013,34 +4015,9 @@ FamilyNavigator.prototype._replayAncestorExpand = function (fid, pid, lineIndex,
         + '&gen=' + encodeURIComponent(childGen + 1)
         + '&known=' + encodeURIComponent(this._getKnownXrefs());
 
-    var xhr = new XMLHttpRequest();
-    xhr.open('GET', url, true);
-    xhr.timeout = 30000;
-    xhr.ontimeout = function () {
-        nav._showToast(__('Request timed out \u2014 some branches may not have loaded.'));
-        callback();
-    };
-    xhr.onerror = function () {
-        nav._showToast(__('Connection error \u2014 some branches may not have loaded.'));
-        callback();
-    };
-    xhr.onreadystatechange = function () {
-        if (xhr.readyState === 4) {
-            if (xhr.status === 200 && xhr.responseText) {
-                try {
-                    var newData = JSON.parse(xhr.responseText);
-                    if (newData.nodes && newData.nodes.length > 0) {
-                        nav._expansionHistory.push({ type: 'ancestor', fid: fid, pid: pid, lineIndex: lineIndex });
-                        nav._mergeAncestorData(childNodeId, newData, lineIndex, fid);
-                    }
-                } catch (e) {
-                    console.error('SP Tree Explorer: replay ancestor parse error', e);
-                }
-            }
-            callback();
-        }
-    };
-    xhr.send();
+    this._requestReplay(url, function (data) {
+        nav._mergeAncestorData(childNodeId, data, lineIndex, fid, pid);
+    }, callback);
 };
 
 // ==========================================================================
@@ -4068,6 +4045,7 @@ FamilyNavigator.prototype.toggleFullscreen = function () {
  * Call before re-creating a FamilyNavigator on the same container.
  */
 FamilyNavigator.prototype.destroy = function () {
+    this._treeGeneration++; // Discard pending navigation and expansion responses.
     // ResizeObserver
     if (this._containerObserver) {
         this._containerObserver.disconnect();
