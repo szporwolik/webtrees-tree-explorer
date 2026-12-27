@@ -62,7 +62,6 @@ class SpTreeExplorerHandler extends AbstractModule implements RequestHandlerInte
         $moduleName = Validator::queryParams($request)->string('module');
 
         $renderer = new FamilyTreeRenderer($prefix, $moduleName, $tree, $rootXref);
-        $renderer->restore();
 
         // Pre-seed known xrefs so the server skips subtrees already in the browser
         $knownRaw = Validator::queryParams($request)->string('known', '');
@@ -94,7 +93,6 @@ class SpTreeExplorerHandler extends AbstractModule implements RequestHandlerInte
         $moduleName = Validator::queryParams($request)->string('module');
 
         $renderer = new FamilyTreeRenderer($prefix, $moduleName, $tree, $xref);
-        $renderer->prepare();
 
         $json = $renderer->navigateTo($xref, $tree);
 
